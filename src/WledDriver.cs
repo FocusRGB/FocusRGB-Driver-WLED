@@ -11,6 +11,7 @@ namespace FocusRgb.Driver.Wled
     {
         private readonly CancellationTokenSource _stop = new();
         private readonly HashSet<string> _active = [];
+        private readonly Dictionary<string, int> _misses = [];
         private volatile Dictionary<string, Strip> _devices = [];
         private IPluginHost _host = null!;
         private Task? _initialScan;
@@ -65,13 +66,25 @@ namespace FocusRgb.Driver.Wled
 
         internal async Task RefreshAsync(CancellationToken token, bool notify = true)
         {
-            var next = await discovery.ScanAsync(token);
+            var online = _devices.Values.Where(strip => strip.Endpoint != null);
+            var (next, claims) = await discovery.ScanAsync(online.Select(s => s.Endpoint!.Address.ToString()), token);
+            foreach (var old in online)
+            {
+                _misses.Remove(old.Id, out var misses);
+                if (misses < 2 && next.Count < 64 && !next.ContainsKey(old.Id)
+                    && !claims[old.Endpoint!.Address].Any(id => id != old.Id))
+                {
+                    _misses[old.Id] = misses + 1;
+                    next.Add(old.Id, old);
+                }
+            }
             foreach (var old in _devices.Values)
             {
-                if (next.Count < 64)
+                if (next.Count >= 64)
                 {
-                    next.TryAdd(old.Id, old with { Endpoint = null });
+                    break;
                 }
+                next.TryAdd(old.Id, old with { Endpoint = null });
             }
             if (next.Count == _devices.Count && next.Values.All(item => _devices.GetValueOrDefault(item.Id) == item))
             {
