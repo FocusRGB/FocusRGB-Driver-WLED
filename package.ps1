@@ -35,7 +35,9 @@ try {
         ($plugin.roles -join ',') -cne 'driver' -or ($plugin.resources -join ',') -cne 'network.lan' -or
         ($plugin.operatingSystems -join ',') -cne 'windows' -or ($plugin.architectures -join ',') -cne 'x64,arm64' -or
         $plugin.license -cne 'MIT' -or !$archive.GetEntry($plugin.entryPoint) -or
-        $settings.schemaVersion -ne 1 -or $settings.fields[0].id -cne 'addresses') {
+        $settings.schemaVersion -ne 1 -or $settings.fields.Count -ne 1 -or
+        $settings.fields[0].id -cne 'sections' -or $settings.fields[0].type -cne 'json' -or
+        $settings.fields[0].format -cne 'led-sections') {
         throw 'Invalid driver manifest or settings schema'
     }
     foreach ($entry in $archive.Entries) {
