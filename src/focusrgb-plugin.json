@@ -1,8 +1,9 @@
 {
   "schemaVersion": 1,
   "id": "driver-wled",
+  "displayName": "WLED",
   "version": "0.1.1",
-  "contractVersion": "1.5",
+  "contractVersion": "1.8",
   "entryPoint": "FocusRgb.Driver.Wled.dll",
   "operatingSystems": ["windows"],
   "architectures": ["x64", "arm64"],

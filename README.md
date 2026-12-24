@@ -1,7 +1,7 @@
 # FocusRGB WLED strip driver
 
 This Windows driver sends native FocusRGB frames to WLED controllers on a trusted LAN.
-It supports FocusRGB plugin protocol 1.5, Windows x64 and ARM64, and the .NET 10 runtime.
+It supports FocusRGB plugin protocol 1.8, Windows x64 and ARM64, and the .NET 10 runtime.
 
 ## Install and configure
 
@@ -62,7 +62,7 @@ and sections omitted from that frame are black. WLED segments and presets stay u
 ## Build and verify
 
 Use the .NET 10 SDK specified in `global.json` and PowerShell. NuGet supplies
-`FocusRgb.PluginSdk` 1.5.0 and Zeroconf. No other repository or hardware is required.
+`FocusRgb.PluginSdk` 1.8.0 and Zeroconf. No other repository or hardware is required.
 
 ```powershell
 dotnet restore Wled.slnx

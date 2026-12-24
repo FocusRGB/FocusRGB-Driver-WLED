@@ -36,7 +36,7 @@ namespace FocusRgb.Driver.Wled
             _monitor ??= MonitorAsync(_stop.Token);
             return Task.FromResult(new InitializeResult
             {
-                PluginId = "driver-wled", PluginVersion = "0.1.1", ContractVersion = "1.5",
+                PluginId = "driver-wled", PluginVersion = "0.1.1", ContractVersion = "1.8",
                 Capabilities =
                 [
                     new() { Id = DriverCapabilities.Devices, Support = "supported" },
