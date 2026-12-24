@@ -23,8 +23,8 @@ namespace FocusRgb.Driver.Wled
                 MaxResponseContentBufferSize = 64 * 1024
             };
             using var udp = new UdpClient();
-            var addresses = Discovery.LoadAddresses(Environment.GetEnvironmentVariable("FOCUSRGB_PLUGIN_DATA_DIRECTORY"));
-            using var driver = new WledDriver(new Discovery(http, addresses, Discovery.BrowseAsync), udp.SendAsync);
+            var settings = Settings.Load(Environment.GetEnvironmentVariable("FOCUSRGB_PLUGIN_DATA_DIRECTORY"));
+            using var driver = new WledDriver(new Discovery(http, settings, Discovery.BrowseAsync), udp.SendAsync);
             await PluginServer.RunAsync(driver, Console.In, Console.Out, Console.Error);
         }
 
@@ -93,7 +93,7 @@ namespace FocusRgb.Driver.Wled
                 {
                     DeviceId = strip.Id, PhysicalId = strip.Id, DisplayName = strip.Name,
                     Online = strip.Endpoint != null,
-                    Zones = [new DriverZone { ZoneId = "main", LedCount = strip.Count }]
+                    Zones = strip.Sections.Select(s => new DriverZone { ZoneId = s.Id, LedCount = s.Count }).ToArray()
                 }).ToArray()
             };
         }
@@ -108,10 +108,10 @@ namespace FocusRgb.Driver.Wled
             {
                 var strip = devices.GetValueOrDefault(device.DeviceId);
                 var outcome = "rejected";
-                if (strip != null && device.Zones[0].Rgb.Length == 4 * strip.Count)
+                if (strip != null && Assemble(strip, device) is { } rgb)
                 {
                     outcome = strip.Endpoint == null ? "offline"
-                        : await StreamAsync(strip.Endpoint, device.Zones[0].Rgb, timeout.Token);
+                        : await StreamAsync(strip.Endpoint, rgb, timeout.Token);
                 }
                 return new DriverFrameOutcome { DeviceId = device.DeviceId, Outcome = outcome };
             }));
@@ -126,9 +126,29 @@ namespace FocusRgb.Driver.Wled
             return new DriverFrameResult { Outcomes = results };
         }
 
-        private async Task<string> StreamAsync(IPEndPoint endpoint, string encoded, CancellationToken token)
+        private static byte[]? Assemble(Strip strip, DriverFrameDevice device)
         {
-            var rgb = Convert.FromBase64String(encoded);
+            if (device.Zones.Count == 0 || device.Zones.Count > strip.Sections.Length)
+            {
+                return null;
+            }
+            var rgb = new byte[strip.Count * 3];
+            var seen = new HashSet<string>();
+            foreach (var zone in device.Zones)
+            {
+                if (!strip.ById.TryGetValue(zone.ZoneId, out var section) || !seen.Add(zone.ZoneId)
+                    || zone.Rgb.Length != section.Count * 4
+                    || !Convert.TryFromBase64String(zone.Rgb, rgb.AsSpan(section.Start * 3, section.Count * 3),
+                        out var written) || written != section.Count * 3)
+                {
+                    return null;
+                }
+            }
+            return rgb;
+        }
+
+        private async Task<string> StreamAsync(IPEndPoint endpoint, byte[] rgb, CancellationToken token)
+        {
             var packet = new byte[4 + Math.Min(rgb.Length, 489 * 3)];
             packet[0] = 4;
             packet[1] = 2;
