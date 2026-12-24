@@ -85,6 +85,97 @@ namespace FocusRgb.Driver.Wled.Tests
         }
 
         [Fact]
+        public async Task Discovery_ReprobesKnownIp_WhenMulticastIsEmpty()
+        {
+            _network.Multicast = ["192.168.1.1"];
+            await StartAsync(new Settings());
+            _network.Multicast = [];
+            _network.Probes.Clear();
+            await _driver.RefreshAsync(Token);
+            Assert.Equal("192.168.1.1", Assert.Single(_network.Probes).Host);
+            Assert.Equal(0, _host.Changes);
+        }
+
+        [Fact]
+        public async Task Discovery_PrioritizesManualThenKnownIps_WhenMulticastExceedsCap()
+        {
+            _network.Multicast = ["192.168.1.1"];
+            await StartAsync(new Settings("192.168.1.2"));
+            _network.Probes.Clear();
+            _network.Multicast = Enumerable.Range(2, 70).Select(i => $"192.168.1.{i}").ToArray();
+            await _driver.RefreshAsync(Token);
+            Assert.Equal(["192.168.1.2", "192.168.1.1", .. _network.Multicast.Skip(1).Take(62)],
+                _network.Probes.Select(p => p.Host));
+        }
+
+        [Fact]
+        public async Task Discovery_ResetsMissesIndependently_WhenOneDeviceRecovers()
+        {
+            _network.Info["192.168.1.2"] = """{"mac":"001122aabbdd","leds":{"count":1}}""";
+            await StartAsync();
+            var info = _network.Info["192.168.1.1"];
+            _network.Info.Clear();
+            await _driver.RefreshAsync(Token);
+            await _driver.RefreshAsync(Token);
+            _network.Info["192.168.1.1"] = info;
+            await _driver.RefreshAsync(Token);
+            _network.Info.Clear();
+            await _driver.RefreshAsync(Token);
+            await _driver.RefreshAsync(Token);
+            var frame = await FrameAsync([1, 2, 3], Desk, Other);
+            Assert.Equal(["accepted", "offline"], frame.Outcomes.Select(o => o.Outcome));
+            Assert.Equal(1, _host.Changes);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Discovery_DropsOldEndpointImmediately_WhenIpReportsAnotherMac(bool duplicate)
+        {
+            await StartAsync();
+            _network.Info["192.168.1.1"] = """{"mac":"001122aabbdd","leds":{"count":1},"udpport":3000}""";
+            if (duplicate)
+            {
+                _network.Info["192.168.1.2"] = _network.Info["192.168.1.1"];
+            }
+            await _driver.RefreshAsync(Token);
+            Assert.Equal("offline", Assert.Single((await FrameAsync([1, 2, 3], Desk)).Outcomes).Outcome);
+            Assert.Empty(_sent);
+        }
+
+        [Fact]
+        public async Task Discovery_RetiresOldEndpoint_WhenAliasesReturnConflictingMacs()
+        {
+            await StartAsync(new Settings("192.168.1.1"));
+            _network.Multicast = ["0xc0a80101"]; // Same IPv4 address without a DNS lookup.
+            _network.SecondReply = """{"mac":"001122aabbdd","leds":{"count":1}}""";
+            _network.Probes.Clear();
+            await _driver.RefreshAsync(Token);
+            Assert.Equal(2, _network.Probes.Count);
+            Assert.Equal("offline", Assert.Single((await FrameAsync([1, 2, 3], Desk)).Outcomes).Outcome);
+            Assert.Empty(_sent);
+        }
+
+        [Fact]
+        public async Task Discovery_RetiresReassignedIp_WhenReplacementReportsInvalidLedCount()
+        {
+            await StartAsync();
+            _network.Info["192.168.1.1"] = """{"mac":"001122aabbdd","leds":{"count":0}}""";
+            await _driver.RefreshAsync(Token);
+            Assert.False(Assert.Single((await _driver.ListDriverDevicesAsync(Token)).Devices).Online);
+        }
+
+        [Fact]
+        public async Task Discovery_StopsOutputImmediately_WhenOnlineMacBecomesAmbiguous()
+        {
+            await StartAsync();
+            _network.Info["192.168.1.2"] = _network.Info["192.168.1.1"];
+            await _driver.RefreshAsync(Token);
+            Assert.False(Assert.Single((await _driver.ListDriverDevicesAsync(Token)).Devices).Online);
+            Assert.Equal(1, _host.Changes);
+        }
+
+        [Fact]
         public async Task Discovery_PreservesIdentity_WhenDeviceGoesOfflineAndMoves()
         {
             var original = Assert.Single(await StartAsync());
@@ -92,8 +183,20 @@ namespace FocusRgb.Driver.Wled.Tests
             Assert.Equal(0, _host.Changes);
             var info = _network.Info["192.168.1.1"];
             _network.Info.Clear();
+            for (var miss = 1; miss <= 2; miss++)
+            {
+                await _driver.RefreshAsync(Token);
+                Assert.True(Assert.Single((await _driver.ListDriverDevicesAsync(Token)).Devices).Online);
+                Assert.Equal(0, _host.Changes);
+                Assert.Equal("accepted", Assert.Single((await FrameAsync([1, 2, 3], Desk)).Outcomes).Outcome);
+                Assert.Equal("192.168.1.1", Assert.Single(_sent).Target.Address.ToString());
+                _sent.Clear();
+            }
             await _driver.RefreshAsync(Token);
             Assert.False(Assert.Single((await _driver.ListDriverDevicesAsync(Token)).Devices).Online);
+            Assert.Equal(1, _host.Changes);
+            Assert.Equal("offline", Assert.Single((await FrameAsync([1, 2, 3], Desk)).Outcomes).Outcome);
+            Assert.Empty(_sent);
             _network.Info["192.168.1.2"] = info;
             await _driver.RefreshAsync(Token);
             Assert.Equal(2, _host.Changes);
@@ -109,6 +212,7 @@ namespace FocusRgb.Driver.Wled.Tests
         {
             _network.Multicast = null;
             _network.StallProbe = true;
+            _network.ProbeDelay = 1500;
             Assert.Equal(Desk, Assert.Single(await StartAsync().WaitAsync(TimeSpan.FromSeconds(4), Token)).DeviceId);
             Assert.True(_network.ProbeCancelled);
         }
@@ -332,6 +436,8 @@ namespace FocusRgb.Driver.Wled.Tests
             public string? Slow { get; set; }
             public string[]? Multicast { get; set; } = [];
             public bool StallProbe { get; set; }
+            public int ProbeDelay { get; set; }
+            public string? SecondReply { get; set; }
             public bool ProbeCancelled { get; private set; }
             public List<Uri> Probes { get; } = [];
             public Dictionary<string, string> Info { get; } = new()
@@ -364,6 +470,11 @@ namespace FocusRgb.Driver.Wled.Tests
                         }
                     }
                     throw new HttpRequestException();
+                }
+                await Task.Delay(ProbeDelay, token);
+                if (Probes.Count == 2 && SecondReply != null)
+                {
+                    json = SecondReply;
                 }
                 return new HttpResponseMessage { Content = new StringContent(json) };
             }

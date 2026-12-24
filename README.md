@@ -17,10 +17,16 @@ as a new plugin. The plugin ID changed in 0.1.1.
    advertised port (default 21324). WLED must accept realtime UDP input.
 4. Select the strip in Devices and apply native setup. Use only one writer per controller.
 
-Every scan checks up to 64 addresses, manual entries first. The driver reads `/json/info`
-and uses the reported LED count for each strip. Known offline devices retain their MAC identity.
-Two addresses claiming the same MAC disable output for that MAC until a scan resolves the conflict.
-Discovery repeats after ten seconds. LAN discovery and realtime UDP are unauthenticated.
+Each scan checks up to 64 hosts, starting with manual entries, then IPs of online controllers,
+then mDNS results. The driver allows 2.5 seconds per probe to read the LED count and MAC from
+`/json/info`. It waits ten seconds between scans.
+
+Frames continue through two missed scans. A successful probe resets that controller's count.
+The third consecutive miss marks it offline, usually after about 30 seconds plus scan time.
+Known offline devices retain their MAC identity. If an IP reports a different MAC, the driver
+immediately stops using that IP for the previous controller. Two endpoints claiming the same
+MAC disable output for that MAC until a scan resolves the conflict.
+LAN discovery and realtime UDP are unauthenticated.
 
 Frames use DNRGB packets of up to 489 LEDs. Release drains the current write through the SDK.
 There is no background frame queue or keepalive. WLED should resume its own preset about
