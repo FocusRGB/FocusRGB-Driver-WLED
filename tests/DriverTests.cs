@@ -34,7 +34,7 @@ namespace FocusRgb.Driver.Wled.Tests
 
         private async Task<IReadOnlyList<DriverDevice>> StartAsync(Settings? settings = null)
         {
-            var discovery = new Discovery(_http, settings ?? new Settings("192.168.1.1, 192.168.1.2"), _network.BrowseAsync);
+            var discovery = new Discovery(_http, settings ?? new Settings(), _network.BrowseAsync);
             _driver = new WledDriver(discovery, SendAsync);
             _driver.Connect(_host);
             var init = await _driver.InitializeAsync(new InitializeParameters
@@ -60,13 +60,13 @@ namespace FocusRgb.Driver.Wled.Tests
             }, Token);
 
         [Fact]
-        public async Task Discovery_CombinesManualAndMulticast_WhenAddressesOverlap()
+        public async Task Discovery_DeduplicatesMulticast_WhenAddressesOverlap()
         {
-            _network.Multicast = ["192.168.1.1", "192.168.1.3", "8.8.8.8"];
+            _network.Multicast = ["192.168.1.1", "192.168.1.1", "192.168.1.3", "8.8.8.8"];
             _network.Info["192.168.1.3"] = """{"name":"Bed","mac":"001122aabbdd","leds":{"count":1},"udpport":3000}""";
             var devices = await StartAsync();
             Assert.Equal("_wled._tcp.local.", _network.Service);
-            Assert.Equal(3, _network.Probes.Count);
+            Assert.Equal(2, _network.Probes.Count);
             Assert.Equal([Desk, Other], devices.Select(d => d.PhysicalId));
             Assert.Equal("Desk", devices[0].DisplayName);
             Assert.Equal("main", Assert.Single(devices[0].Zones).ZoneId);
@@ -97,14 +97,14 @@ namespace FocusRgb.Driver.Wled.Tests
         }
 
         [Fact]
-        public async Task Discovery_PrioritizesManualThenKnownIps_WhenMulticastExceedsCap()
+        public async Task Discovery_PrioritizesKnownIps_WhenMulticastExceedsCap()
         {
             _network.Multicast = ["192.168.1.1"];
-            await StartAsync(new Settings("192.168.1.2"));
+            await StartAsync();
             _network.Probes.Clear();
             _network.Multicast = Enumerable.Range(2, 70).Select(i => $"192.168.1.{i}").ToArray();
             await _driver.RefreshAsync(Token);
-            Assert.Equal(["192.168.1.2", "192.168.1.1", .. _network.Multicast.Skip(1).Take(62)],
+            Assert.Equal(["192.168.1.1", .. _network.Multicast.Order(StringComparer.Ordinal).Take(63)],
                 _network.Probes.Select(p => p.Host));
         }
 
@@ -146,7 +146,7 @@ namespace FocusRgb.Driver.Wled.Tests
         [Fact]
         public async Task Discovery_RetiresOldEndpoint_WhenAliasesReturnConflictingMacs()
         {
-            await StartAsync(new Settings("192.168.1.1"));
+            await StartAsync();
             _network.Multicast = ["0xc0a80101"]; // Same IPv4 address without a DNS lookup.
             _network.SecondReply = """{"mac":"001122aabbdd","leds":{"count":1}}""";
             _network.Probes.Clear();
@@ -208,9 +208,8 @@ namespace FocusRgb.Driver.Wled.Tests
         }
 
         [Fact]
-        public async Task Discovery_ReturnsManualDevices_WhenMulticastFailsAndHttpPeerStalls()
+        public async Task Discovery_ReturnsHealthyDevice_WhenHttpPeerStalls()
         {
-            _network.Multicast = null;
             _network.StallProbe = true;
             _network.ProbeDelay = 1500;
             Assert.Equal(Desk, Assert.Single(await StartAsync().WaitAsync(TimeSpan.FromSeconds(4), Token)).DeviceId);
@@ -271,23 +270,24 @@ namespace FocusRgb.Driver.Wled.Tests
         }
 
         private static Settings Configure(string sections, string key = Desk) =>
-            Load($$$"""{"addresses":"192.168.1.1,192.168.1.2","sections":{"{{{key}}}":{{{sections}}}}}""");
+            Load($$$"""{"sections":{"{{{key}}}":{{{sections}}}}}""");
 
         private void SetCount(int count) =>
-            _network.Info["192.168.1.1"] = $$$"""{"mac":"001122aabbcc","leds":{"count":{{{count}}}}}""";
+            _network.Info["192.168.1.1"] = $$$"""{"name":"Desk","mac":"001122aabbcc","leds":{"count":{{{count}}}}}""";
 
-        private async Task<string> WriteAsync(params (string Id, string Rgb)[] zones)
+        private async Task<string[]> WriteAsync(params (string Id, string Rgb)[] sections)
         {
             var result = await _driver.WriteDriverFrameAsync(new DriverFrameParameters
             {
                 Sequence = 1,
-                Devices = [new DriverFrameDevice
+                Devices = sections.Select(s => new DriverFrameDevice
                 {
-                    DeviceId = Desk,
-                    Zones = zones.Select(z => new DriverFrameZone { ZoneId = z.Id, Rgb = z.Rgb }).ToArray()
-                }]
+                    DeviceId = Desk + ":" + s.Id,
+                    Zones = [new DriverFrameZone { ZoneId = "main", Rgb = s.Rgb }]
+                }).ToArray()
             }, Token);
-            return Assert.Single(result.Outcomes).Outcome;
+            Assert.Equal(sections.Select(s => Desk + ":" + s.Id), result.Outcomes.Select(o => o.DeviceId));
+            return result.Outcomes.Select(o => o.Outcome).ToArray();
         }
 
         private const string Split = """[{"id":"a","start":0,"count":1},{"id":"b","start":1,"count":2}]""";
@@ -300,23 +300,26 @@ namespace FocusRgb.Driver.Wled.Tests
         public async Task Frame_UsesPhysicalOrder_WhenContiguousSectionsArriveReversed(string key)
         {
             SetCount(3);
-            var device = Assert.Single(await StartAsync(Configure(Split, key)));
-            Assert.Equal(Desk, device.PhysicalId);
-            Assert.Equal([("a", 1), ("b", 2)], device.Zones.Select(z => (z.ZoneId, z.LedCount)));
-            Assert.Equal("accepted", await WriteAsync(("b", "BAUGBwgJ"), ("a", "AQID")));
+            var devices = await StartAsync(Configure(Split, key));
+            Assert.Equal([Desk + ":a", Desk + ":b"], devices.Select(d => d.DeviceId));
+            Assert.Equal(["wled:001122aabbcc.a", "wled:001122aabbcc.b"], devices.Select(d => d.PhysicalId));
+            Assert.Equal(["Desk - a", "Desk - b"], devices.Select(d => d.DisplayName));
+            Assert.All(devices, d => Assert.Equal("main", Assert.Single(d.Zones).ZoneId));
+            Assert.Equal([1, 2], devices.Select(d => d.Zones[0].LedCount));
+            Assert.Equal(["accepted", "accepted"], await WriteAsync(("b", "BAUGBwgJ"), ("a", "AQID")));
             Assert.Equal<byte>([4, 2, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9], Assert.Single(_sent).Data);
         }
 
         [Fact]
-        public async Task Frame_BlacksGapsAndOmittedSections_WhenZoneSpansPackets()
+        public async Task Frame_PreservesSiblingAndBlackGaps_WhenBatchesSpanPackets()
         {
             SetCount(491);
             await StartAsync(Configure("""[{"id":"first","start":0,"count":1},{"id":"edge","start":488,"count":2}]"""));
-            Assert.Equal("accepted", await WriteAsync(("first", "AQID")));
+            Assert.Equal(["accepted"], await WriteAsync(("first", "AQID")));
             _sent.Clear();
-            Assert.Equal("accepted", await WriteAsync(("edge", "AQIDBAUG")));
+            Assert.Equal(["accepted"], await WriteAsync(("edge", "AQIDBAUG")));
             Assert.Equal(2, _sent.Count);
-            Assert.Equal<byte>([4, 2, 0, 0, .. new byte[488 * 3], 1, 2, 3], _sent[0].Data);
+            Assert.Equal<byte>([4, 2, 0, 0, 1, 2, 3, .. new byte[487 * 3], 1, 2, 3], _sent[0].Data);
             Assert.Equal<byte>([4, 2, 1, 233, 4, 5, 6, 0, 0, 0], _sent[1].Data);
         }
 
@@ -335,7 +338,7 @@ namespace FocusRgb.Driver.Wled.Tests
             Assert.Equal(2, fallback.Zones[0].LedCount);
             SetCount(3);
             await _driver.RefreshAsync(Token);
-            Assert.Equal(2, Assert.Single((await _driver.ListDriverDevicesAsync(Token)).Devices).Zones.Count);
+            Assert.Equal(2, (await _driver.ListDriverDevicesAsync(Token)).Devices.Count);
             Assert.Equal(2, _host.Changes);
         }
 
@@ -358,7 +361,7 @@ namespace FocusRgb.Driver.Wled.Tests
         [InlineData("""[{"id":"a","start":1,"count":1},{"id":"b","start":0,"count":2}]""")]
         public void Settings_UsesMain_WhenSectionsInvalid(string sections)
         {
-            Assert.Equal(new Section("main", 0, 3), Assert.Single(Configure(sections).SectionsFor(Desk, 3)));
+            Assert.Equal(new Section("main", 0, 3) { IsFallback = true }, Assert.Single(Configure(sections).SectionsFor(Desk, 3)));
         }
 
         [Fact]
@@ -384,30 +387,137 @@ namespace FocusRgb.Driver.Wled.Tests
         }
 
         [Theory]
-        [InlineData("{", "")]
-        [InlineData("""{"sections":{},"sections":{"001122aabbcc":[{"id":"a","start":0,"count":1}]}}""", "")]
-        [InlineData("""{"addresses":"desk.local","sections":false}""", "desk.local")]
-        [InlineData("""{"addresses":"desk.local,10.0.0.1"}""", "desk.local,10.0.0.1")]
-        public void Settings_UsesMain_WhenSettingsIncomplete(string json, string addresses)
+        [InlineData("{")]
+        [InlineData("""{"sections":{},"sections":{"001122aabbcc":[{"id":"a","start":0,"count":1}]}}""")]
+        [InlineData("""{"addresses":"192.168.1.1","sections":false}""")]
+        [InlineData("""{"addresses":"192.168.1.1"}""")]
+        public async Task Settings_IgnoresLegacyAddresses_WhenSettingsIncomplete(string json)
         {
+            _network.Multicast = null;
             var settings = Load(json);
-            Assert.Equal(addresses, settings.Addresses);
-            Assert.Equal("main", Assert.Single(settings.SectionsFor(Desk, 3)).Id);
+            Assert.True(Assert.Single(settings.SectionsFor(Desk, 3)).IsFallback);
+            Assert.Empty(await StartAsync(settings));
+            Assert.Empty(_network.Probes);
         }
 
         [Theory]
         [InlineData("unknown", "AQID")]
-        [InlineData("a", "AQID")]
         [InlineData("b", "AQID")]
         [InlineData("b", "AQIDBAU=")]
-        [InlineData("b", "!!!!!!!!")]
-        public async Task Frame_RejectsEntireDevice_WhenAnyZoneInvalid(string id, string rgb)
+        [InlineData("b", "AQID!!!!")]
+        public async Task Frame_PreservesPreviousPixels_WhenSiblingInvalid(string id, string rgb)
         {
             SetCount(3);
             await StartAsync(Configure(Split));
-            Assert.Equal("rejected", await WriteAsync(("a", "AQID"), (id, rgb)));
-            Assert.Equal("rejected", await WriteAsync());
+            Assert.Equal(["accepted"], await WriteAsync(("b", "BAUGBwgJ")));
+            _sent.Clear();
+            Assert.Equal(["accepted", "rejected"], await WriteAsync(("a", "AQID"), (id, rgb)));
+            Assert.Equal<byte>([4, 2, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9], Assert.Single(_sent).Data);
+        }
+
+        [Theory]
+        [InlineData()]
+        [InlineData("a")]
+        [InlineData("main", "main")]
+        public async Task Frame_RejectsDevice_WhenZoneListInvalid(params string[] ids)
+        {
+            SetCount(3);
+            await StartAsync(Configure(Split));
+            var result = await _driver.WriteDriverFrameAsync(new DriverFrameParameters
+            {
+                Sequence = 1,
+                Devices = [new DriverFrameDevice
+                {
+                    DeviceId = Desk + ":a",
+                    Zones = ids.Select(id => new DriverFrameZone { ZoneId = id, Rgb = "AQID" }).ToArray()
+                }]
+            }, Token);
+            Assert.Equal("rejected", Assert.Single(result.Outcomes).Outcome);
             Assert.Empty(_sent);
+        }
+
+        [Fact]
+        public async Task Discovery_PreservesDistinctIds_WhenSectionsMoveWithController()
+        {
+            string[] ids = ["main", "A", "a", "a:b", "a-b", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-23b3634e2751a892", new('x', 48), new('X', 64)];
+            var name = new string('D', 130);
+            _network.Info["192.168.1.1"] = $$$"""{"name":"{{{name}}}","mac":"001122aabbcc","leds":{"count":8}}""";
+            var devices = await StartAsync(Configure(JsonSerializer.Serialize(ids.Select((id, start) => new { id, start, count = 1 }))));
+            Assert.Equal(ids.Length, devices.Select(d => d.DeviceId).Distinct().Count());
+            Assert.Equal(ids.Length, devices.Select(d => d.PhysicalId).Distinct().Count());
+            Assert.All(devices, (d, i) =>
+            {
+                Assert.Matches(@"^mac:001122aabbcc:[A-Za-z0-9._:-]{1,47}$", d.DeviceId);
+                Assert.Matches(@"^wled:001122aabbcc[.][a-z0-9._-]{1,110}$", d.PhysicalId);
+                Assert.Equal(name[..(125 - ids[i].Length)] + " - " + ids[i], d.DisplayName);
+                if (ids[i].Length <= 47)
+                {
+                    Assert.Equal(Desk + ":" + ids[i], d.DeviceId);
+                }
+            });
+            await FrameAsync([4, 5, 6], devices[1].DeviceId);
+            _sent.Clear();
+            _network.Info["192.168.1.2"] = _network.Info["192.168.1.1"];
+            _network.Info.Remove("192.168.1.1");
+            await _driver.RefreshAsync(Token);
+            var moved = (await _driver.ListDriverDevicesAsync(Token)).Devices;
+            Assert.Equal(devices.Select(d => (d.DeviceId, d.PhysicalId)), moved.Select(d => (d.DeviceId, d.PhysicalId)));
+            await FrameAsync([1, 2, 3], devices[0].DeviceId);
+            Assert.Equal<byte>([1, 2, 3, 4, 5, 6], Assert.Single(_sent).Data[4..10]);
+            Assert.Equal("192.168.1.2", Assert.Single(_sent).Target.Address.ToString());
+        }
+
+        [Fact]
+        public async Task Discovery_SkipsWholeController_WhenOnlyOneSlotRemains()
+        {
+            SetCount(63);
+            _network.Multicast = ["192.168.1.3", "192.168.1.2", "192.168.1.1"];
+            _network.Info["192.168.1.2"] = """{"mac":"001122aabbdd","leds":{"count":3}}""";
+            _network.Info["192.168.1.3"] = """{"mac":"001122aabbee","leds":{"count":1}}""";
+            var many = JsonSerializer.Serialize(Enumerable.Range(0, 63).Select(start => new { id = $"s{start}", start, count = 1 }));
+            var devices = await StartAsync(Load($$$"""{"sections":{"{{{Desk}}}":{{{many}}},"{{{Other}}}":{{{Split}}}}}"""));
+            Assert.Equal(64, devices.Count);
+            Assert.Equal("mac:001122aabbee", devices[^1].DeviceId);
+            Assert.DoesNotContain(devices, d => d.DeviceId.StartsWith(Other, StringComparison.Ordinal));
+            await _driver.RefreshAsync(Token);
+            Assert.Equal(0, _host.Changes);
+        }
+
+        [Fact]
+        public async Task Release_ClearsOnlyReleasedSlice_WhenSiblingContinues()
+        {
+            SetCount(3);
+            await StartAsync(Configure("""[{"id":"a","start":0,"count":1},{"id":"b","start":1,"count":1},{"id":"c","start":2,"count":1}]"""));
+            await WriteAsync(("a", "AQID"), ("b", "BAUG"));
+            var release = new DriverReleaseParameters { DeviceIds = [Desk + ":a"] };
+            Assert.Equal("released", Assert.Single((await _driver.ReleaseDriverAsync(release, Token)).Outcomes).Outcome);
+            Assert.Single(_sent);
+            await WriteAsync(("c", "BwgJ"));
+            Assert.Equal<byte>([4, 2, 0, 0, 0, 0, 0, 4, 5, 6, 7, 8, 9], _sent.Last().Data);
+        }
+
+        [Fact]
+        public async Task Frame_DropsCachedPixels_WhenStripGrows()
+        {
+            SetCount(3);
+            await StartAsync(Configure(Split));
+            await WriteAsync(("a", "AQID"));
+            SetCount(4);
+            await _driver.RefreshAsync(Token);
+            await WriteAsync(("b", "BAUGBwgJ"));
+            Assert.Equal<byte>([4, 2, 0, 0, 0, 0, 0, 4, 5, 6, 7, 8, 9, 0, 0, 0], _sent.Last().Data);
+        }
+
+        [Fact]
+        public async Task Frame_DiscardsFailedUpdates_WhenControllerTimesOut()
+        {
+            SetCount(3);
+            await StartAsync(Configure(Split));
+            _network.Slow = "192.168.1.1";
+            Assert.Equal(["unavailable", "unavailable"], await WriteAsync(("a", "AQID"), ("b", "BAUGBwgJ")));
+            _network.Slow = null;
+            await WriteAsync(("a", "AQID"));
+            Assert.Equal<byte>([4, 2, 0, 0, 1, 2, 3, .. new byte[6]], Assert.Single(_sent).Data);
         }
 
         public void Dispose()
@@ -434,7 +544,7 @@ namespace FocusRgb.Driver.Wled.Tests
         {
             public string? Service { get; private set; }
             public string? Slow { get; set; }
-            public string[]? Multicast { get; set; } = [];
+            public string[]? Multicast { get; set; } = ["192.168.1.1", "192.168.1.2"];
             public bool StallProbe { get; set; }
             public int ProbeDelay { get; set; }
             public string? SecondReply { get; set; }
