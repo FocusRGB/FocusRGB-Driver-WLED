@@ -7,19 +7,20 @@ using Zeroconf;
 
 namespace FocusRgb.Driver.Wled
 {
-    internal sealed record Section(string Id, int Start, int Count);
+    internal sealed record Section(string Id, int Start, int Count)
+    {
+        internal bool IsFallback { get; init; }
+    }
 
     internal sealed record Strip(string Id, string Name, int Count, IPEndPoint? Endpoint, Section[] Sections)
     {
-        public IReadOnlyDictionary<string, Section> ById { get; } = Sections.ToDictionary(s => s.Id);
-
         public bool Equals(Strip? other) => other != null && Id == other.Id && Name == other.Name
             && Count == other.Count && Equals(Endpoint, other.Endpoint) && Sections.SequenceEqual(other.Sections);
 
         public override int GetHashCode() => HashCode.Combine(Id, Name, Count, Endpoint);
     }
 
-    internal sealed class Settings(string addresses = "")
+    internal sealed class Settings
     {
         private static readonly JsonSerializerOptions SectionOptions = new()
         {
@@ -28,7 +29,6 @@ namespace FocusRgb.Driver.Wled
             AllowDuplicateProperties = false
         };
 
-        public string Addresses { get; } = addresses;
         private readonly Dictionary<string, Section[]?> _sections = [];
 
         public static Settings Load(string? directory)
@@ -51,19 +51,7 @@ namespace FocusRgb.Driver.Wled
                 }
                 using var json = JsonDocument.Parse(File.ReadAllText(file.FullName));
                 var root = json.RootElement;
-                var addresses = "";
-                if (root.TryGetProperty("addresses", out var manual))
-                {
-                    if (manual.ValueKind == JsonValueKind.String)
-                    {
-                        addresses = manual.GetString()!;
-                    }
-                    else
-                    {
-                        Console.Error.WriteLine("Cannot read manual addresses. Check WLED settings.");
-                    }
-                }
-                var settings = new Settings(addresses);
+                var settings = new Settings();
                 if (root.EnumerateObject().Count(p => p.NameEquals("sections")) > 1)
                 {
                     Console.Error.WriteLine("Duplicate WLED sections settings. Using main zones.");
@@ -162,7 +150,7 @@ namespace FocusRgb.Driver.Wled
                 }
                 Console.Error.WriteLine($"WLED sections for {id} exceed {count} LEDs. Using main.");
             }
-            return [new("main", 0, count)];
+            return [new("main", 0, count) { IsFallback = true }];
         }
     }
 
@@ -188,13 +176,16 @@ namespace FocusRgb.Driver.Wled
             }
             catch (Exception) when (!token.IsCancellationRequested)
             {
-                // A failed multicast scan must leave manual discovery available.
                 Console.Error.WriteLine("WLED multicast discovery failed.");
             }
 
-            var hosts = settings.Addresses.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Concat(known).Concat(discovered).Distinct(StringComparer.OrdinalIgnoreCase).Take(64);
-            var results = await Task.WhenAll(hosts.Select(host => ProbeAsync(host, token)));
+            var hosts = known.Concat(discovered.Order(StringComparer.Ordinal))
+                .Distinct(StringComparer.OrdinalIgnoreCase).Take(65).ToArray();
+            if (hosts.Length > 64)
+            {
+                Console.Error.WriteLine("WLED discovery limited to 64 hosts. Skipping additional hosts.");
+            }
+            var results = await Task.WhenAll(hosts.Take(64).Select(host => ProbeAsync(host, token)));
             var devices = new Dictionary<string, Strip>();
             // Keep MAC claims even when a controller has invalid settings or a duplicate MAC.
             var claims = results.OfType<Probe>().ToLookup(p => p.Address, p => p.Id);
@@ -227,16 +218,7 @@ namespace FocusRgb.Driver.Wled
             deadline.CancelAfter(2500);
             try
             {
-                if (!IPAddress.TryParse(host, out var address))
-                {
-                    if (Uri.CheckHostName(host) != UriHostNameType.Dns)
-                    {
-                        return null;
-                    }
-                    address = (await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, deadline.Token))
-                        .FirstOrDefault(IsLan);
-                }
-                if (address is null || !IsLan(address))
+                if (!IPAddress.TryParse(host, out var address) || !IsLan(address))
                 {
                     return null;
                 }
@@ -255,8 +237,13 @@ namespace FocusRgb.Driver.Wled
                     return new Probe(address, id, null);
                 }
                 var name = info.Name?.Trim();
-                return new Probe(address, id, new Strip(id, name is { Length: > 0 and <= 128 } ? name : "WLED " + mac,
-                    info.Leds.Count, new IPEndPoint(address, info.Port ?? 21324), settings.SectionsFor(id, info.Leds.Count)));
+                var sections = settings.SectionsFor(id, info.Leds.Count);
+                if (string.IsNullOrEmpty(name) || (sections[0].IsFallback && name.Length > 128))
+                {
+                    name = "WLED " + mac;
+                }
+                return new Probe(address, id, new Strip(id, name, info.Leds.Count,
+                    new IPEndPoint(address, info.Port ?? 21324), sections));
             }
             catch (Exception ex) when (ex is HttpRequestException or SocketException or JsonException
                 or OperationCanceledException or ArgumentException or IOException)

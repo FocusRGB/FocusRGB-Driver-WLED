@@ -10,14 +10,13 @@ as a new plugin. The plugin ID changed in 0.1.1.
 
 1. Use FocusRGB's custom ZIP installation with `FocusRGB-Driver-WLED.zip`. Enable the driver.
 2. Keep the PC and controllers on the same multicast network for automatic discovery
-   (`_wled._tcp.local.`). If multicast is blocked, open plugin settings and enter comma-separated
-   IPv4 addresses or hostnames under **Manual WLED addresses**, for example `192.168.1.30, desk.local`.
-   Restart the driver after saving. Only private and link-local IPv4 destinations are queried.
+   (`_wled._tcp.local.`). The driver ignores legacy `addresses` settings. It only queries
+   private and link-local IPv4 destinations.
 3. Check that the PC can reach each controller over HTTP on port 80 and send UDP to its
    advertised port (default 21324). WLED must accept realtime UDP input.
 4. Select the strip in Devices and apply native setup. Use only one writer per controller.
 
-Each scan checks up to 64 hosts, starting with manual entries, then IPs of online controllers,
+Each scan checks up to 64 hosts, starting with the IPs of online controllers,
 then mDNS results. The driver allows 2.5 seconds per probe to read the LED count and MAC from
 `/json/info`. It waits ten seconds between scans.
 
@@ -52,7 +51,7 @@ driver after saving. The driver reads `sections` from `settings.json` in
 ```
 
 The first controller needs at least 60 LEDs. The second uses LEDs 10 through 29.
-Use the device ID or a 12-digit hexadecimal MAC, optionally separated by colons or
+Use the controller ID (`mac:` followed by 12 hex digits) or a 12-digit hexadecimal MAC, optionally separated by colons or
 hyphens. MAC keys ignore case. Give each controller 1 to 64 sections with unique,
 case-sensitive IDs of 1 to 64 ASCII letters, digits or `._:-` characters. Each
 `start` is a zero-based integer and each `count` is a positive integer.
@@ -62,8 +61,22 @@ MAC keys restore `main` for that controller and log a warning to standard error.
 invalid top-level sections value restores `main` for all controllers. Discovery
 checks the ranges again when the LED count changes.
 
-Each frame combines the supplied zones into one physical strip in LED order. Gaps
-and sections omitted from that frame are black. WLED segments and presets stay unchanged.
+For a controller named Desk, the first example creates **Desk - left** and **Desk - right**.
+Each device has a single `main` zone and can be placed independently in layouts, profiles
+and Playground. Reassign existing layouts that used section zones. Long names keep the
+section ID and shorten the controller name to fit 128 characters.
+
+Whole strips use `mac:<mac>` for both IDs. Sections use `mac:<mac>:<section>` and physical
+ID `wled:<mac>.<normalized-section>`. Long device IDs and sections containing uppercase
+letters or colons use stable hash suffixes where needed. Keep this driver as the only
+writer for each WLED controller because section IDs are distinct from the whole-strip ID.
+The driver lists up to 64 devices, prioritizing online controllers and sorting by MAC.
+It skips a controller and logs a warning if its sections cannot all fit.
+
+Each request sends one DNRGB stream per affected controller. Gaps and sections that
+have never received a frame stay black. Omitted sections keep their last accepted pixels
+across batches. Release clears only the released pixels for the next stream. Changing
+the LED count or section definitions resets the buffer. WLED segments and presets stay unchanged.
 
 ## Build and verify
 

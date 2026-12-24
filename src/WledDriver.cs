@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using FocusRgb.Contracts;
 using FocusRgb.PluginSdk;
 
@@ -12,10 +14,32 @@ namespace FocusRgb.Driver.Wled
         private readonly CancellationTokenSource _stop = new();
         private readonly HashSet<string> _active = [];
         private readonly Dictionary<string, int> _misses = [];
-        private volatile Dictionary<string, Strip> _devices = [];
+        private Dictionary<string, Controller> _controllers = [];
+        private volatile Dictionary<string, Target> _devices = [];
         private IPluginHost _host = null!;
         private Task? _initialScan;
         private Task? _monitor;
+
+        private sealed record Controller(Strip Strip, byte[] Rgb, byte[] Pending)
+        {
+            public bool Stage(Section section, DriverFrameDevice device)
+            {
+                if (device.Zones is not [{ ZoneId: "main" } zone] || zone.Rgb.Length != section.Count * 4)
+                {
+                    return false;
+                }
+                var slice = Pending.AsSpan(section.Start * 3, section.Count * 3);
+                if (Convert.TryFromBase64String(zone.Rgb, slice, out var written) && written == slice.Length)
+                {
+                    return true;
+                }
+                // Failed decoding can leave a partially written prefix.
+                Rgb.AsSpan(section.Start * 3, slice.Length).CopyTo(slice);
+                return false;
+            }
+        }
+
+        private sealed record Target(Controller Controller, Section Section, DriverDevice Device);
 
         public static async Task Main()
         {
@@ -66,49 +90,107 @@ namespace FocusRgb.Driver.Wled
 
         internal async Task RefreshAsync(CancellationToken token, bool notify = true)
         {
-            var online = _devices.Values.Where(strip => strip.Endpoint != null);
+            var online = _controllers.Values.Select(c => c.Strip).Where(strip => strip.Endpoint != null);
             var (next, claims) = await discovery.ScanAsync(online.Select(s => s.Endpoint!.Address.ToString()), token);
             foreach (var old in online)
             {
                 _misses.Remove(old.Id, out var misses);
-                if (misses < 2 && next.Count < 64 && !next.ContainsKey(old.Id)
+                if (misses < 2 && !next.ContainsKey(old.Id)
                     && !claims[old.Endpoint!.Address].Any(id => id != old.Id))
                 {
                     _misses[old.Id] = misses + 1;
                     next.Add(old.Id, old);
                 }
             }
-            foreach (var old in _devices.Values)
+            foreach (var old in _controllers.Values)
             {
-                if (next.Count >= 64)
-                {
-                    break;
-                }
-                next.TryAdd(old.Id, old with { Endpoint = null });
+                next.TryAdd(old.Strip.Id, old.Strip with { Endpoint = null });
             }
-            if (next.Count == _devices.Count && next.Values.All(item => _devices.GetValueOrDefault(item.Id) == item))
+            var admitted = new Dictionary<string, Controller>();
+            var remaining = 64;
+            foreach (var strip in next.Values.OrderBy(s => s.Endpoint == null).ThenBy(s => s.Id, StringComparer.Ordinal))
+            {
+                if (strip.Sections.Length > remaining)
+                {
+                    Console.Error.WriteLine($"Skipping {strip.Id}. All sections must fit within 64 devices.");
+                    _misses.Remove(strip.Id);
+                    continue;
+                }
+                remaining -= strip.Sections.Length;
+                var old = _controllers.GetValueOrDefault(strip.Id);
+                var sameLayout = old != null && old.Strip.Count == strip.Count
+                    && old.Strip.Sections.SequenceEqual(strip.Sections);
+                admitted[strip.Id] = sameLayout ? old! with { Strip = strip }
+                    : new Controller(strip, new byte[strip.Count * 3], new byte[strip.Count * 3]);
+            }
+            if (admitted.Count == _controllers.Count
+                && admitted.All(pair => _controllers.GetValueOrDefault(pair.Key) == pair.Value))
             {
                 return;
             }
-            _devices = next;
+
+            var devices = new Dictionary<string, Target>();
+            foreach (var controller in admitted.Values)
+            {
+                foreach (var section in controller.Strip.Sections)
+                {
+                    var device = Describe(controller.Strip, section);
+                    devices.Add(device.DeviceId, new Target(controller, section, device));
+                }
+            }
+            _controllers = admitted;
+            _devices = devices;
             if (notify)
             {
                 await _host.NotifyDriverStatusChangedAsync(token);
             }
         }
 
+        private static DriverDevice Describe(Strip strip, Section section)
+        {
+            var id = strip.Id;
+            var physical = id;
+            var suffix = "";
+            if (!section.IsFallback)
+            {
+                var key = section.Id;
+                var normalized = key.ToLowerInvariant().Replace(':', '-');
+                var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.ASCII.GetBytes(key)));
+                if (normalized != key)
+                {
+                    normalized = normalized[..Math.Min(normalized.Length, 45)] + "-" + hash;
+                }
+                physical = $"wled:{strip.Id[4..]}.{normalized}";
+                id += ":" + key;
+                if (id.Length > 64)
+                {
+                    // A literal 47-character key can itself look like a shortened ID.
+                    var shortKey = key[..30] + "-" + hash[..16];
+                    for (var n = 1; strip.Sections.Any(s => s.Id == shortKey); n++)
+                    {
+                        shortKey = $"{key[..27]}-{n}-{hash[..16]}";
+                    }
+                    id = strip.Id + ":" + shortKey;
+                }
+                suffix = " - " + key;
+            }
+            var length = Math.Min(strip.Name.Length, 128 - suffix.Length);
+            if (char.IsHighSurrogate(strip.Name[length - 1]))
+            {
+                length--;
+            }
+            return new DriverDevice
+            {
+                DeviceId = id, PhysicalId = physical, DisplayName = strip.Name[..length] + suffix,
+                Online = strip.Endpoint != null,
+                Zones = [new DriverZone { ZoneId = "main", LedCount = section.Count }]
+            };
+        }
+
         public async Task<DriverDevicesListResult> ListDriverDevicesAsync(CancellationToken cancellationToken)
         {
             await _initialScan!.WaitAsync(cancellationToken);
-            return new DriverDevicesListResult
-            {
-                Devices = _devices.Values.Select(strip => new DriverDevice
-                {
-                    DeviceId = strip.Id, PhysicalId = strip.Id, DisplayName = strip.Name,
-                    Online = strip.Endpoint != null,
-                    Zones = strip.Sections.Select(s => new DriverZone { ZoneId = s.Id, LedCount = s.Count }).ToArray()
-                }).ToArray()
-            };
+            return new DriverDevicesListResult { Devices = _devices.Values.Select(t => t.Device).ToArray() };
         }
 
         public async Task<DriverFrameResult> WriteDriverFrameAsync(DriverFrameParameters parameters,
@@ -117,16 +199,48 @@ namespace FocusRgb.Driver.Wled
             var devices = _devices;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(100);
-            var results = await Task.WhenAll(parameters.Devices.Select(async device =>
+            var results = new DriverFrameOutcome[parameters.Devices.Count];
+            var batches = new Dictionary<Controller, List<int>>();
+            foreach (var (index, device) in parameters.Devices.Index())
             {
-                var strip = devices.GetValueOrDefault(device.DeviceId);
-                var outcome = "rejected";
-                if (strip != null && Assemble(strip, device) is { } rgb)
+                if (devices.TryGetValue(device.DeviceId, out var target) && target.Controller.Stage(target.Section, device))
                 {
-                    outcome = strip.Endpoint == null ? "offline"
-                        : await StreamAsync(strip.Endpoint, rgb, timeout.Token);
+                    if (!batches.TryGetValue(target.Controller, out var indices))
+                    {
+                        batches[target.Controller] = indices = [];
+                    }
+                    indices.Add(index);
                 }
-                return new DriverFrameOutcome { DeviceId = device.DeviceId, Outcome = outcome };
+                else
+                {
+                    results[index] = new DriverFrameOutcome { DeviceId = device.DeviceId, Outcome = "rejected" };
+                }
+            }
+
+            await Task.WhenAll(batches.Select(async batch =>
+            {
+                var (controller, indices) = batch;
+                var outcome = controller.Strip.Endpoint is { } endpoint
+                    ? await StreamAsync(endpoint, controller.Pending, timeout.Token) : "offline";
+                // Keep both buffers in sync. Failed writes must never appear in a later sibling frame.
+                foreach (var index in indices)
+                {
+                    var id = parameters.Devices[index].DeviceId;
+                    var section = devices[id].Section;
+                    var offset = section.Start * 3;
+                    var size = section.Count * 3;
+                    var current = controller.Rgb.AsSpan(offset, size);
+                    var pending = controller.Pending.AsSpan(offset, size);
+                    if (outcome == "accepted")
+                    {
+                        pending.CopyTo(current);
+                    }
+                    else
+                    {
+                        current.CopyTo(pending);
+                    }
+                    results[index] = new DriverFrameOutcome { DeviceId = id, Outcome = outcome };
+                }
             }));
             foreach (var result in results)
             {
@@ -137,27 +251,6 @@ namespace FocusRgb.Driver.Wled
             }
             cancellationToken.ThrowIfCancellationRequested();
             return new DriverFrameResult { Outcomes = results };
-        }
-
-        private static byte[]? Assemble(Strip strip, DriverFrameDevice device)
-        {
-            if (device.Zones.Count == 0 || device.Zones.Count > strip.Sections.Length)
-            {
-                return null;
-            }
-            var rgb = new byte[strip.Count * 3];
-            var seen = new HashSet<string>();
-            foreach (var zone in device.Zones)
-            {
-                if (!strip.ById.TryGetValue(zone.ZoneId, out var section) || !seen.Add(zone.ZoneId)
-                    || zone.Rgb.Length != section.Count * 4
-                    || !Convert.TryFromBase64String(zone.Rgb, rgb.AsSpan(section.Start * 3, section.Count * 3),
-                        out var written) || written != section.Count * 3)
-                {
-                    return null;
-                }
-            }
-            return rgb;
         }
 
         private async Task<string> StreamAsync(IPEndPoint endpoint, byte[] rgb, CancellationToken token)
@@ -192,6 +285,15 @@ namespace FocusRgb.Driver.Wled
             CancellationToken cancellationToken)
         {
             // The SDK serializes release behind writes. No datagrams are queued beyond a frame call.
+            var devices = _devices;
+            foreach (var id in parameters.DeviceIds)
+            {
+                if (devices.TryGetValue(id, out var target))
+                {
+                    Array.Clear(target.Controller.Rgb, target.Section.Start * 3, target.Section.Count * 3);
+                    Array.Clear(target.Controller.Pending, target.Section.Start * 3, target.Section.Count * 3);
+                }
+            }
             return Task.FromResult(new DriverReleaseResult
             {
                 Outcomes = parameters.DeviceIds.Select(id => new DriverReleaseOutcome
