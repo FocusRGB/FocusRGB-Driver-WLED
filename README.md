@@ -18,13 +18,46 @@ as a new plugin. The plugin ID changed in 0.1.1.
 4. Select the strip in Devices and apply native setup. Use only one writer per controller.
 
 Every scan checks up to 64 addresses, manual entries first. The driver reads `/json/info`
-and presents one zone in LED index order. Known offline devices retain their MAC identity.
+and uses the reported LED count for each strip. Known offline devices retain their MAC identity.
 Two addresses claiming the same MAC disable output for that MAC until a scan resolves the conflict.
 Discovery repeats after ten seconds. LAN discovery and realtime UDP are unauthenticated.
 
 Frames use DNRGB packets of up to 489 LEDs. Release drains the current write through the SDK.
 There is no background frame queue or keepalive. WLED should resume its own preset about
 two seconds after the last packet. The driver never changes presets or SignalRGB settings.
+
+## LED sections
+
+By default, each controller has one `main` zone covering the whole strip. To place sections
+independently on a layout, enter the following object in **LED sections** and restart the
+driver after saving. The driver reads `sections` from `settings.json` in
+`FOCUSRGB_PLUGIN_DATA_DIRECTORY` only at startup.
+
+```json
+{
+  "mac:001122aabbcc": [
+    { "id": "left", "start": 0, "count": 30 },
+    { "id": "right", "start": 30, "count": 30 }
+  ],
+  "AA-BB-CC-DD-EE-FF": [
+    { "id": "shelf", "start": 10, "count": 20 }
+  ]
+}
+```
+
+The first controller needs at least 60 LEDs. The second uses LEDs 10 through 29.
+Use the device ID or a 12-digit hexadecimal MAC, optionally separated by colons or
+hyphens. MAC keys ignore case. Give each controller 1 to 64 sections with unique,
+case-sensitive IDs of 1 to 64 ASCII letters, digits or `._:-` characters. Each
+`start` is a zero-based integer and each `count` is a positive integer.
+
+Ranges must fit within `leds.count` and cannot overlap. Invalid sections or duplicate
+MAC keys restore `main` for that controller and log a warning to standard error. An
+invalid top-level sections value restores `main` for all controllers. Discovery
+checks the ranges again when the LED count changes.
+
+Each frame combines the supplied zones into one physical strip in LED order. Gaps
+and sections omitted from that frame are black. WLED segments and presets stay unchanged.
 
 ## Build and verify
 

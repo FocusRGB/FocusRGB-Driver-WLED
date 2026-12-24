@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using FocusRgb.PluginSdk;
 using FocusRgb.Contracts;
 using Xunit;
@@ -13,15 +14,12 @@ namespace FocusRgb.Driver.Wled.Tests
         private readonly FakeHost _host = new();
         private readonly HttpClient _http;
         private readonly List<(IPEndPoint Target, byte[] Data)> _sent = [];
-        private readonly WledDriver _driver;
+        private WledDriver _driver = null!;
         private static CancellationToken Token => TestContext.Current.CancellationToken;
 
         public DriverTests()
         {
             _http = new HttpClient(_network);
-            var discovery = new Discovery(_http, "192.168.1.1, 192.168.1.2", _network.BrowseAsync);
-            _driver = new WledDriver(discovery, SendAsync);
-            _driver.Connect(_host);
         }
 
         private async ValueTask<int> SendAsync(ReadOnlyMemory<byte> packet, IPEndPoint target, CancellationToken token)
@@ -34,8 +32,11 @@ namespace FocusRgb.Driver.Wled.Tests
             return packet.Length;
         }
 
-        private async Task<IReadOnlyList<DriverDevice>> StartAsync()
+        private async Task<IReadOnlyList<DriverDevice>> StartAsync(Settings? settings = null)
         {
+            var discovery = new Discovery(_http, settings ?? new Settings("192.168.1.1, 192.168.1.2"), _network.BrowseAsync);
+            _driver = new WledDriver(discovery, SendAsync);
+            _driver.Connect(_host);
             var init = await _driver.InitializeAsync(new InitializeParameters
             {
                 ContractVersion = "1.5", Host = new() { Name = "test", Version = "1.0.0" }
@@ -67,7 +68,8 @@ namespace FocusRgb.Driver.Wled.Tests
             Assert.Equal(3, _network.Probes.Count);
             Assert.Equal([Desk, Other], devices.Select(d => d.PhysicalId));
             Assert.Equal("Desk", devices[0].DisplayName);
-            Assert.Equal(1, Assert.Single(devices[0].Zones).LedCount);
+            Assert.Equal("main", Assert.Single(devices[0].Zones).ZoneId);
+            Assert.Equal(1, devices[0].Zones[0].LedCount);
             await FrameAsync([1, 2, 3], Desk, Other);
             Assert.Equal([21324, 3000], _sent.Select(p => p.Target.Port));
         }
@@ -149,14 +151,13 @@ namespace FocusRgb.Driver.Wled.Tests
             Assert.Single(_sent);
         }
 
-        [Fact]
-        public void LoadAddresses_ReadsManualTargets_WhenSettingsExist()
+        private static Settings Load(string json)
         {
             var directory = Directory.CreateTempSubdirectory();
             try
             {
-                File.WriteAllText(Path.Combine(directory.FullName, "settings.json"), """{"addresses":"desk.local,10.0.0.1"}""");
-                Assert.Equal("desk.local,10.0.0.1", Discovery.LoadAddresses(directory.FullName));
+                File.WriteAllText(Path.Combine(directory.FullName, "settings.json"), json);
+                return Settings.Load(directory.FullName);
             }
             finally
             {
@@ -164,9 +165,149 @@ namespace FocusRgb.Driver.Wled.Tests
             }
         }
 
+        private static Settings Configure(string sections, string key = Desk) =>
+            Load($$$"""{"addresses":"192.168.1.1,192.168.1.2","sections":{"{{{key}}}":{{{sections}}}}}""");
+
+        private void SetCount(int count) =>
+            _network.Info["192.168.1.1"] = $$$"""{"mac":"001122aabbcc","leds":{"count":{{{count}}}}}""";
+
+        private async Task<string> WriteAsync(params (string Id, string Rgb)[] zones)
+        {
+            var result = await _driver.WriteDriverFrameAsync(new DriverFrameParameters
+            {
+                Sequence = 1,
+                Devices = [new DriverFrameDevice
+                {
+                    DeviceId = Desk,
+                    Zones = zones.Select(z => new DriverFrameZone { ZoneId = z.Id, Rgb = z.Rgb }).ToArray()
+                }]
+            }, Token);
+            return Assert.Single(result.Outcomes).Outcome;
+        }
+
+        private const string Split = """[{"id":"a","start":0,"count":1},{"id":"b","start":1,"count":2}]""";
+
+        [Theory]
+        [InlineData("MAC:001122AABBCC")]
+        [InlineData("001122aabbcc")]
+        [InlineData("00:11:22:AA:BB:CC")]
+        [InlineData("00-11-22-aa-bb-cc")]
+        public async Task Frame_UsesPhysicalOrder_WhenContiguousSectionsArriveReversed(string key)
+        {
+            SetCount(3);
+            var device = Assert.Single(await StartAsync(Configure(Split, key)));
+            Assert.Equal(Desk, device.PhysicalId);
+            Assert.Equal([("a", 1), ("b", 2)], device.Zones.Select(z => (z.ZoneId, z.LedCount)));
+            Assert.Equal("accepted", await WriteAsync(("b", "BAUGBwgJ"), ("a", "AQID")));
+            Assert.Equal<byte>([4, 2, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9], Assert.Single(_sent).Data);
+        }
+
+        [Fact]
+        public async Task Frame_BlacksGapsAndOmittedSections_WhenZoneSpansPackets()
+        {
+            SetCount(491);
+            await StartAsync(Configure("""[{"id":"first","start":0,"count":1},{"id":"edge","start":488,"count":2}]"""));
+            Assert.Equal("accepted", await WriteAsync(("first", "AQID")));
+            _sent.Clear();
+            Assert.Equal("accepted", await WriteAsync(("edge", "AQIDBAUG")));
+            Assert.Equal(2, _sent.Count);
+            Assert.Equal<byte>([4, 2, 0, 0, .. new byte[488 * 3], 1, 2, 3], _sent[0].Data);
+            Assert.Equal<byte>([4, 2, 1, 233, 4, 5, 6, 0, 0, 0], _sent[1].Data);
+        }
+
+        [Fact]
+        public async Task Discovery_RevalidatesOnlyReportedChanges_WhenStripShrinksAndGrows()
+        {
+            SetCount(3);
+            await StartAsync(Configure(Split));
+            await _driver.RefreshAsync(Token);
+            Assert.Equal(0, _host.Changes);
+            SetCount(2);
+            await _driver.RefreshAsync(Token);
+            await _driver.RefreshAsync(Token);
+            var fallback = Assert.Single((await _driver.ListDriverDevicesAsync(Token)).Devices);
+            Assert.Equal("main", Assert.Single(fallback.Zones).ZoneId);
+            Assert.Equal(2, fallback.Zones[0].LedCount);
+            SetCount(3);
+            await _driver.RefreshAsync(Token);
+            Assert.Equal(2, Assert.Single((await _driver.ListDriverDevicesAsync(Token)).Devices).Zones.Count);
+            Assert.Equal(2, _host.Changes);
+        }
+
+        [Theory]
+        [InlineData("null")]
+        [InlineData("{}")]
+        [InlineData("[]")]
+        [InlineData("[null]")]
+        [InlineData("""[{"id":"a","start":0,"start":1,"count":1}]""")]
+        [InlineData("""[{"id":null,"start":0,"count":1}]""")]
+        [InlineData("""[{"id":"a","count":1}]""")]
+        [InlineData("""[{"id":"a","start":"0","count":1}]""")]
+        [InlineData("""[{"id":"a","start":-1,"count":1}]""")]
+        [InlineData("""[{"id":"a","start":0,"count":0}]""")]
+        [InlineData("""[{"id":"a","start":2,"count":2}]""")]
+        [InlineData("""[{"id":"a","start":2147483647,"count":1}]""")]
+        [InlineData("""[{"id":"","start":0,"count":1}]""")]
+        [InlineData("""[{"id":"bad id","start":0,"count":1}]""")]
+        [InlineData("""[{"id":"a","start":0,"count":1},{"id":"a","start":1,"count":1}]""")]
+        [InlineData("""[{"id":"a","start":1,"count":1},{"id":"b","start":0,"count":2}]""")]
+        public void Settings_UsesMain_WhenSectionsInvalid(string sections)
+        {
+            Assert.Equal(new Section("main", 0, 3), Assert.Single(Configure(sections).SectionsFor(Desk, 3)));
+        }
+
+        [Fact]
+        public void Settings_EnforcesProtocolLimits_WhenIdsOrArraysAreLong()
+        {
+            var entries = Enumerable.Range(0, 65).Select(i => new { id = i.ToString(), start = i, count = 1 });
+            Assert.Equal(64, Configure(JsonSerializer.Serialize(entries.Take(64))).SectionsFor(Desk, 65).Length);
+            Assert.Equal("main", Assert.Single(Configure(JsonSerializer.Serialize(entries)).SectionsFor(Desk, 65)).Id);
+            var longId = new string('a', 65);
+            Assert.Equal("main", Assert.Single(Configure($$"""[{"id":"{{longId}}","start":0,"count":1}]""").SectionsFor(Desk, 3)).Id);
+        }
+
+        [Theory]
+        [InlineData("001122AABBCC")]
+        [InlineData(Desk)]
+        public void Settings_IsolatesFallback_WhenControllerKeysRepeat(string key)
+        {
+            var settings = Load($$$"""
+                {"sections":{"{{{Desk}}}":{{{Split}}},"{{{key}}}":{{{Split}}},"{{{Other}}}":{{{Split}}}}}
+                """);
+            Assert.Equal("main", Assert.Single(settings.SectionsFor(Desk, 3)).Id);
+            Assert.Equal(2, settings.SectionsFor(Other, 3).Length);
+        }
+
+        [Theory]
+        [InlineData("{", "")]
+        [InlineData("""{"sections":{},"sections":{"001122aabbcc":[{"id":"a","start":0,"count":1}]}}""", "")]
+        [InlineData("""{"addresses":"desk.local","sections":false}""", "desk.local")]
+        [InlineData("""{"addresses":"desk.local,10.0.0.1"}""", "desk.local,10.0.0.1")]
+        public void Settings_UsesMain_WhenSettingsIncomplete(string json, string addresses)
+        {
+            var settings = Load(json);
+            Assert.Equal(addresses, settings.Addresses);
+            Assert.Equal("main", Assert.Single(settings.SectionsFor(Desk, 3)).Id);
+        }
+
+        [Theory]
+        [InlineData("unknown", "AQID")]
+        [InlineData("a", "AQID")]
+        [InlineData("b", "AQID")]
+        [InlineData("b", "AQIDBAU=")]
+        [InlineData("b", "!!!!!!!!")]
+        public async Task Frame_RejectsEntireDevice_WhenAnyZoneInvalid(string id, string rgb)
+        {
+            SetCount(3);
+            await StartAsync(Configure(Split));
+            Assert.Equal("rejected", await WriteAsync(("a", "AQID"), (id, rgb)));
+            Assert.Equal("rejected", await WriteAsync());
+            Assert.Empty(_sent);
+        }
+
         public void Dispose()
         {
-            _driver.Dispose();
+            _driver?.Dispose();
             _http.Dispose();
         }
 
