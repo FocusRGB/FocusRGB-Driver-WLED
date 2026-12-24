@@ -3,7 +3,7 @@
     <UseAppHost>false</UseAppHost>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="FocusRgb.PluginSdk" Version="[1.5.0]" />
+    <PackageReference Include="FocusRgb.PluginSdk" Version="[1.8.0]" />
     <PackageReference Include="Zeroconf" Version="3.7.16" />
     <InternalsVisibleTo Include="FocusRgb.Driver.Wled.Tests" />
     <None Update="focusrgb-*.json" CopyToOutputDirectory="PreserveNewest" />

@@ -39,8 +39,9 @@ namespace FocusRgb.Driver.Wled.Tests
             _driver.Connect(_host);
             var init = await _driver.InitializeAsync(new InitializeParameters
             {
-                ContractVersion = "1.5", Host = new() { Name = "test", Version = "1.0.0" }
+                ContractVersion = "1.8", Host = new() { Name = "test", Version = "1.0.0" }
             }, Token);
+            Assert.Equal("1.8", init.ContractVersion);
             Assert.Equal("driver-wled", init.PluginId);
             Assert.Equal("0.1.1", init.PluginVersion);
             Assert.Equal(["driver.devices", "driver.frames", "driver.status"], init.Capabilities.Select(c => c.Id));
